@@ -291,7 +291,10 @@
       (kbd "RET") #'codex-ide-status-mode-display-session-at-point
       (kbd "<return>") #'codex-ide-status-mode-display-session-at-point)))
 ;; Always enable
-(setq codex-ide-want-mcp-bridge t)
+(setq codex-ide-want-mcp-bridge t
+      codex-ide-emacs-bridge-require-approval t
+      codex-ide-emacs-bridge-server-name
+      (format "/run/user/%d/emacs/server" (user-uid)))
 
 ;; vterm: start in insert mode and disable trailing whitespace display
 (add-to-list 'evil-insert-state-modes 'vterm-mode)
@@ -1156,17 +1159,48 @@ is the only reliable way to recolor vterm cells.")
 
 (global-clipetty-mode)
 
+(defun my/tmux-client-tty (&optional frame)
+  "Return the active tmux client's TTY for terminal FRAME, or nil.
+Use the emacsclient frame's environment rather than the daemon's environment."
+  (let* ((frame (or frame (selected-frame)))
+         (tmux (getenv "TMUX" frame))
+         (socket (and tmux (car (split-string tmux ","))))
+         (target (or (getenv "TMUX_PANE" frame) (terminal-name frame))))
+    (when (and (not (display-graphic-p frame)) socket target)
+      (condition-case nil
+          (with-temp-buffer
+            (when (eq 0 (process-file "tmux" nil t nil "-S" socket
+                                     "display-message" "-p" "-t" target "#{client_tty}"))
+              (let ((tty (string-trim (buffer-string))))
+                (when (string-prefix-p "/dev/" tty) tty))))
+        (error nil)))))
+
 (defun my/refresh-ssh-tty ()
-  "Pull current SSH_TTY from tmux into Emacs environment."
+  "Refresh SSH_TTY for the selected terminal frame and its subprocesses."
   (interactive)
-  (when (getenv "TMUX")
-    (let ((tty (string-trim
-                (shell-command-to-string
-                 "tmux display-message -p '#{client_tty}'"))))
-      (setenv "SSH_TTY" tty)
-      (message "SSH_TTY updated to %s" tty))))
+  (let* ((frame (selected-frame))
+         (tty (my/tmux-client-tty frame)))
+    (if tty
+        (progn
+          ;; Clipetty reads this frame parameter explicitly.
+          (let ((process-environment
+                 (copy-sequence (or (frame-parameter frame 'environment)
+                                    process-environment))))
+            (setenv "SSH_TTY" tty)
+            (set-frame-parameter frame 'environment process-environment))
+          (setenv "SSH_TTY" tty)
+          (when (called-interactively-p 'interactive)
+            (message "SSH_TTY updated to %s" tty))
+          tty)
+      (when (called-interactively-p 'interactive)
+        (message "No active tmux client found for this terminal frame")))))
 
 (add-hook 'focus-in-hook #'my/refresh-ssh-tty)
+(add-hook 'server-after-make-frame-hook #'my/refresh-ssh-tty)
+
+;; Avoid clipetty overriding the frame's TTY with stale tmux session SSH_TTY.
+(with-eval-after-load 'clipetty
+  (advice-add 'clipetty--get-tmux-ssh-tty :override #'my/tmux-client-tty))
 
 ;;; ============================================================
 ;;; Automatically revert files when they change on disk
